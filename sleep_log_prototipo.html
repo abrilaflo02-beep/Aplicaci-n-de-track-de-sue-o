@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sleep Log – estilo libreta</title>
+  <style>
+    :root{
+      --paper-bg:#f9efe8; /* tono crema */
+      --paper-dot:#e6d8cf; /* puntos sutiles */
+      --ink:#3b2f2a;
+      --marker:#ff9696; /* color base del marcador */
+      --grid:#b8a79d;
+    }
+    html,body{height:100%;margin:0;font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial;}
+    body{background:#eee;display:flex;align-items:center;justify-content:center;padding:10px}
+    .app{width:min(1100px,95vw);background:var(--paper-bg);box-shadow:0 10px 30px rgba(0,0,0,.15);border-radius:14px;overflow:hidden}
+    header{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #e0d5cd}
+    header .title{font-weight:800;letter-spacing:.06em}
+    header button{border:1px solid #d2c6be;background:#fff;cursor:pointer;border-radius:8px;padding:6px 10px}
+    #canvas{width:100%;height:70vh;display:block}
+    footer{display:flex;gap:16px;align-items:center;justify-content:space-between;padding:8px 14px;border-top:1px solid #e0d5cd;font-size:14px;color:#6b5e57}
+    .legend{display:flex;gap:12px;align-items:center}
+    .pill{width:22px;height:12px;border-radius:3px;background:var(--marker);opacity:.6}
+    .small{font-size:12px;color:#7b6f68}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="title">SLEEP LOG</div>
+      <div>
+        <button id="prev">◀ Mes anterior</button>
+        <button id="today">Hoy</button>
+        <button id="next">Mes siguiente ▶</button>
+      </div>
+    </header>
+    <canvas id="canvas"></canvas>
+    <footer>
+      <div class="legend"><span class="pill"></span>Arrastra en una fila para pintar tu sueño. Click sobre el trazo para ajustar.</div>
+      <div id="stats" class="small"></div>
+    </footer>
+  </div>
+
+  <script>
+  // ====== Utilidades de fecha ======
+  const dfn = {
+    startOfMonth(d){ const x=new Date(d.getFullYear(), d.getMonth(), 1); x.setHours(0,0,0,0); return x; },
+    daysInMonth(y,m){ return new Date(y, m+1, 0).getDate(); },
+    pad(n){return String(n).padStart(2,'0');},
+    ymd(d){return `${d.getFullYear()}-${dfn.pad(d.getMonth()+1)}-${dfn.pad(d.getDate())}`;}
+  };
+
+  // ====== Estado ======
+  const state = {
+    refDate: new Date(), // mes visible
+    // datos: { 'YYYY-MM-DD': {start: 22.5, end: 6.75, segments:[ [start,end], ... ] } }
+    data: {},
+    hoverInfo: null,
+  };
+
+  // Cargar de localStorage
+  const LS_KEY = 'sleep-log-v1';
+  try{ state.data = JSON.parse(localStorage.getItem(LS_KEY)||'{}') }catch(e){ state.data = {} }
+
+  // ====== Canvas y escala ======
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+
+  // layout: margen para horas y borde
+  let layout = { left: 48, top: 36, right: 20, bottom: 24, rowH: 24 };
+
+  function resize(){
+    const ratio = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth; const h = canvas.clientHeight;
+    canvas.width = Math.floor(w*ratio);
+    canvas.height = Math.floor(h*ratio);
+    ctx.setTransform(ratio,0,0,ratio,0,0); // para dibujar en CSS pixels
+    draw();
+  }
+  window.addEventListener('resize', resize);
+
+  // ====== Dibujo del papel punteado ======
+  function drawPaper(){
+    const {width:w,height:h} = canvas;
+    // fondo
+    ctx.save();
+    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--paper-bg');
+    ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+
+    // puntos tipo bullet journal
+    const dot = getComputedStyle(document.documentElement).getPropertyValue('--paper-dot');
+    ctx.fillStyle = dot;
+    for(let y=8;y<canvas.clientHeight;y+=16){
+      for(let x=8;x<canvas.clientWidth;x+=16){ ctx.fillRect(x, y, 1, 1); }
+    }
+
+    // encabezado "SLEEP LOG" ya está en HTML; aquí solo líneas decorativas
+    ctx.restore();
+  }
+
+  // ====== Conversión horas <-> x, y ======
+  const H_START = 3; // 3am a la izquierda (como tu foto)  -> ajustable
+  const H_END = 27; // 27 = 3am del día siguiente (24+3)
+  function hourToX(h){
+    const {left, right} = layout; const W = canvas.clientWidth - left - right;
+    const span = H_END - H_START; return left + ( (h - H_START) / span ) * W;
+  }
+  function xToHour(x){
+    const {left, right} = layout; const W = canvas.clientWidth - left - right;
+    const span = H_END - H_START; return H_START + ((x - left)/W)*span;
+  }
+  function dayToY(dayIdx){ // 0-based
+    return layout.top + dayIdx*layout.rowH + 0.5; // 0.5 para nitidez
+  }
+
+  // ====== Grid (horas arriba y días a la izquierda) ======
+  function drawGrid(){
+    const {left, top, right, bottom, rowH} = layout;
+    const width = canvas.clientWidth, height = canvas.clientHeight;
+
+    // marco
+    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--grid');
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0.5, 0.5, width-1, height-1);
+
+    // texto cabecera de horas
+    ctx.fillStyle = '#6b5e57';
+    ctx.font = '12px system-ui, -apple-system, Segoe UI, Roboto';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+
+    for(let h=H_START; h<=H_END; h+=1){
+      const hour = h%24; // 0..23
+      const x = hourToX(h);
+      // línea vertical suave cada hora
+      ctx.beginPath(); ctx.moveTo(x, top-6); ctx.lineTo(x, canvas.clientHeight - bottom); ctx.strokeStyle = 'rgba(0,0,0,0.06)'; ctx.stroke();
+      // etiqueta
+      const label = hour===0? '12' : (hour>12? (hour-12) : hour);
+      const ampm = hour<12? 'a' : 'p';
+      ctx.fillText(label, x, 6);
+      // marca de 30 min
+      if(h < H_END){
+        const mid = hourToX(h+0.5);
+        ctx.beginPath(); ctx.moveTo(mid, top-2); ctx.lineTo(mid, top+2); ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.stroke();
+      }
+    }
+
+    // filas por día del mes
+    const d0 = dfn.startOfMonth(state.refDate);
+    const days = dfn.daysInMonth(d0.getFullYear(), d0.getMonth());
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for(let i=0;i<days;i++){
+      const y = dayToY(i);
+      // número de día a la izquierda
+      ctx.fillStyle = '#5b4f49';
+      ctx.fillText(String(i+1), left-8, y+rowH/2);
+      // línea de fila
+      ctx.beginPath();
+      ctx.moveTo(left, y+rowH);
+      ctx.lineTo(canvas.clientWidth - right, y+rowH);
+      ctx.strokeStyle = 'rgba(0,0,0,0.07)';
+      ctx.stroke();
+    }
+  }
+
+  // ====== Trazos estilo marcador ======
+  function jitter(n, amt){ return n + (Math.random()*2-1)*amt; }
+
+  function drawMarkerRect(x1, y1, x2, y2, color){
+    // polígono con bordes temblorosos + relleno con bandas para simular marcador
+    const w = Math.abs(x2-x1); const h = Math.abs(y2-y1);
+    const x = Math.min(x1,x2), y = Math.min(y1,y2);
+
+    // bandas horizontales semi transparentes
+    const bands = Math.max(2, Math.floor(h/3));
+    for(let i=0;i<bands;i++){
+      const yy = y + (i/bands)*h;
+      const hh = h/bands * (0.8 + Math.random()*0.4);
+      ctx.globalAlpha = 0.18 + Math.random()*0.12;
+      ctx.fillStyle = color;
+      ctx.fillRect(x, yy, w, hh);
+    }
+    ctx.globalAlpha = 1;
+
+    // borde irregular
+    ctx.beginPath();
+    const steps = 14;
+    ctx.moveTo(jitter(x,1.8), jitter(y,1.8));
+    for(let i=1;i<=steps;i++){ ctx.lineTo(jitter(x + (w*i/steps),2.0), jitter(y,1.8)); }
+    for(let i=1;i<=steps;i++){ ctx.lineTo(jitter(x+w,1.8), jitter(y + (h*i/steps),2.0)); }
+    for(let i=1;i<=steps;i++){ ctx.lineTo(jitter(x + w - (w*i/steps),2.0), jitter(y+h,1.8)); }
+    for(let i=1;i<=steps;i++){ ctx.lineTo(jitter(x,1.8), jitter(y + h - (h*i/steps),2.0)); }
+    ctx.closePath();
+    ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+
+  // ====== Dibujo de datos de sueño ======
+  function drawSleeps(){
+    const d0 = dfn.startOfMonth(state.refDate);
+    const days = dfn.daysInMonth(d0.getFullYear(), d0.getMonth());
+    const color = getComputedStyle(document.documentElement).getPropertyValue('--marker');
+    for(let i=0;i<days;i++){
+      const date = new Date(d0.getFullYear(), d0.getMonth(), i+1);
+      const key = dfn.ymd(date);
+      const rowY = dayToY(i)+2; // margen
+      const rowH = layout.rowH-4;
+      const item = state.data[key];
+      if(!item) continue;
+      const segments = item.segments && item.segments.length ? item.segments : [[item.start, item.end]];
+      segments.forEach(([s,e])=>{
+        const x1 = hourToX(s), x2 = hourToX(e);
+        drawMarkerRect(x1, rowY, x2, rowY+rowH, color);
+      });
+    }
+  }
+
+  function drawHover(){
+    if(!state.hoverInfo) return;
+    const {x1,x2,y} = state.hoverInfo;
+    ctx.save();
+    ctx.globalAlpha = 0.5; drawMarkerRect(x1,y,x2,y+layout.rowH-4,'#ffa1a1');
+    ctx.restore();
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,canvas.clientWidth,canvas.clientHeight);
+    drawPaper();
+    drawGrid();
+    drawSleeps();
+    drawHover();
+    updateStats();
+  }
+
+  function updateStats(){
+    // duración media del mes mostrado
+    const d0 = dfn.startOfMonth(state.refDate);
+    const days = dfn.daysInMonth(d0.getFullYear(), d0.getMonth());
+    let total=0, count=0;
+    for(let i=0;i<days;i++){
+      const key = dfn.ymd(new Date(d0.getFullYear(), d0.getMonth(), i+1));
+      const it = state.data[key];
+      if(!it) continue;
+      const segs = it.segments && it.segments.length ? it.segments : [[it.start,it.end]];
+      segs.forEach(([s,e])=>{ total += (e-s); });
+      count++;
+    }
+    const el = document.getElementById('stats');
+    if(count===0){ el.textContent = 'Sin datos en este mes'; return; }
+    const hours = (total/count).toFixed(1);
+    el.textContent = `Promedio: ${hours} h por día registrado`;
+  }
+
+  // ====== Interacción ======
+  let dragging = null; // { dayIdx, startH, endH }
+
+  function getDayFromY(y){
+    const idx = Math.floor( (y - layout.top) / layout.rowH );
+    const d0 = dfn.startOfMonth(state.refDate);
+    const days = dfn.daysInMonth(d0.getFullYear(), d0.getMonth());
+    return (idx>=0 && idx<days) ? idx : -1;
+  }
+
+  canvas.addEventListener('mousedown', e=>{
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const dayIdx = getDayFromY(y);
+    if(dayIdx<0) return;
+    const h = xToHour(x);
+    dragging = { dayIdx, startH: h, endH: h };
+    state.hoverInfo = null;
+    draw();
+  });
+
+  canvas.addEventListener('mousemove', e=>{
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    if(dragging){
+      dragging.endH = xToHour(x);
+      const yRow = dayToY(dragging.dayIdx)+2;
+      state.hoverInfo = { x1: hourToX(dragging.startH), x2: hourToX(dragging.endH), y: yRow };
+      draw();
+    }else{
+      // efecto hover: mostrar guía en la fila
+      const dayIdx = getDayFromY(y);
+      if(dayIdx>=0){
+        const yRow = dayToY(dayIdx)+2;
+        state.hoverInfo = { x1: hourToX(H_START), x2: hourToX(H_START+0.001), y: yRow };
+      } else state.hoverInfo = null;
+      draw();
+    }
+  });
+
+  window.addEventListener('mouseup', e=>{
+    if(!dragging) return;
+    const { dayIdx, startH, endH } = dragging; dragging = null;
+    const s = Math.min(startH, endH); const ee = Math.max(startH, endH);
+    // snap a 0.25 h (15 min)
+    const snap = v => Math.round(v*4)/4;
+    const S = snap(s), E = snap(ee);
+
+    // guardar registro
+    const d0 = dfn.startOfMonth(state.refDate);
+    const date = new Date(d0.getFullYear(), d0.getMonth(), dayIdx+1);
+    const key = dfn.ymd(date);
+    if(!state.data[key]) state.data[key] = { segments: [] };
+    state.data[key].segments.push([S,E]);
+    localStorage.setItem(LS_KEY, JSON.stringify(state.data));
+    state.hoverInfo = null;
+    draw();
+  });
+
+  // ====== Navegación de meses ======
+  document.getElementById('prev').onclick = ()=>{ const d=state.refDate; state.refDate=new Date(d.getFullYear(), d.getMonth()-1, 1); draw(); };
+  document.getElementById('next').onclick = ()=>{ const d=state.refDate; state.refDate=new Date(d.getFullYear(), d.getMonth()+1, 1); draw(); };
+  document.getElementById('today').onclick = ()=>{ state.refDate = new Date(); draw(); };
+
+  // Primer render
+  resize();
+  </script>
+</body>
+</html>
